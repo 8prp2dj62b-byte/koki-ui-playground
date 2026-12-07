@@ -1,0 +1,99 @@
+name: Holding Quality Gate
+on:
+  pull_request:
+  push:
+    branches: [main, 'qa/holding-gate']
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  development:
+    name: Development Agent
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm --prefix property-search install --no-audit --no-fund
+      - run: npm --prefix property-search run typecheck
+      - run: node --check property-search/buy-entry.js && node --check property-search/create-menu.js
+  ux:
+    name: UX Agent
+    needs: development
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --prefix /tmp/holding-qa --no-audit --no-fund playwright@1.55.0
+      - run: /tmp/holding-qa/node_modules/.bin/playwright install --with-deps chromium
+      - run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 >/tmp/holding-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765/application-login.html >/dev/null && break; sleep 1; done
+          NODE_PATH=/tmp/holding-qa/node_modules node scripts/holding-ux.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: holding-koki-ux-evidence
+          path: holding-evidence/
+          if-no-files-found: warn
+  qa:
+    name: QA Agent
+    needs: ux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm --prefix property-search install --no-audit --no-fund
+      - run: npm --prefix property-search test
+      - run: grep -Fq '<script src="./property-search/buy-entry.js"></script>' index.html && grep -Fq '<script src="./property-search/create-menu.js"></script>' index.html
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          gradle -p android-shell assembleDebug lintDebug
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2.35.0
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install -r android-shell/app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -W -n eu.tonyshodling.koki/.MainActivity
+            adb shell pidof eu.tonyshodling.koki
+            mkdir -p holding-evidence
+            adb exec-out screencap -p > holding-evidence/koki-android.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: holding-koki-qa-evidence
+          path: |
+            holding-evidence/
+            android-shell/app/build/reports/lint-results-*
+          if-no-files-found: warn
+  release:
+    name: Release Agent
+    needs: [development, ux, qa]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: node -e 'const r=JSON.parse(process.env.RESULTS); for(const [k,v] of Object.entries(r)) console.log(k,v.result); if(Object.values(r).some(v=>v.result!=="success"))process.exit(1)'
